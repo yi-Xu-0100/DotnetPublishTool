@@ -44,6 +44,9 @@
 
 同理，工具也会检查项目目录是否可写（`dotnet publish` 要在其下写 `obj/bin`），不可写时提前在日志里警示。
 
+Dotnet 发布和前端打包页的「最近项目」下拉列表中，点击条目右侧的「×」只删除该条记录，不删除项目文件。
+也可以点「清除记录」清空当前页的历史。
+
 设置与「最近项目」记录默认存放在 `%APPDATA%\DotnetPublishTool\settings.json`；
 该位置不可写时自动退到 `%TEMP%\DotnetPublishTool\settings.json`，避免记录悄悄丢失。
 

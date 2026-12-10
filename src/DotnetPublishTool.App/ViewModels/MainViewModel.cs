@@ -1237,6 +1237,7 @@ public sealed class MainViewModel : ObservableObject
                 throw new InvalidOperationException("无法记录当前项目路径。");
             }
 
+            _lastProjectPath = loadedPath;
             recent.PackagingSettings ??= CaptureProjectPackagingSettings();
             ApplyProjectPackagingSettings(recent);
             PersistSettings();
@@ -1827,9 +1828,19 @@ public sealed class MainViewModel : ObservableObject
         return entry;
     }
 
-    private void RemoveFrontendRecent(RecentFrontendProject entry)
+    internal void RemoveFrontendRecent(RecentFrontendProject entry)
     {
-        RecentFrontendProjects.Remove(entry);
+        if (!RecentFrontendProjects.Remove(entry))
+        {
+            return;
+        }
+
+        // 不卸载当前项目，只避免启动时从备用路径重新加入已移除的记录。
+        if (_lastFrontendProjectPath is not null && string.Equals(SafeFullPath(_lastFrontendProjectPath), SafeFullPath(entry.DirectoryPath), StringComparison.OrdinalIgnoreCase))
+        {
+            _lastFrontendProjectPath = null;
+        }
+
         if (ReferenceEquals(_selectedRecentFrontendProject, entry))
         {
             _selectedRecentFrontendProject = null;
@@ -1844,6 +1855,7 @@ public sealed class MainViewModel : ObservableObject
     private void ClearRecentFrontendProjects()
     {
         RecentFrontendProjects.Clear();
+        _lastFrontendProjectPath = null;
         _selectedRecentFrontendProject = null;
         OnPropertyChanged(nameof(SelectedRecentFrontendProject));
         OnPropertyChanged(nameof(HasRecentFrontendProjects));
@@ -2182,9 +2194,19 @@ public sealed class MainViewModel : ObservableObject
         return entry;
     }
 
-    private void RemoveRecent(RecentProject entry)
+    internal void RemoveRecent(RecentProject entry)
     {
-        RecentProjects.Remove(entry);
+        if (!RecentProjects.Remove(entry))
+        {
+            return;
+        }
+
+        // 不卸载当前项目，只避免启动时从备用路径重新加入已移除的记录。
+        if (_lastProjectPath is not null && string.Equals(SafeFullPath(_lastProjectPath), SafeFullPath(entry.FilePath), StringComparison.OrdinalIgnoreCase))
+        {
+            _lastProjectPath = null;
+        }
+
         if (ReferenceEquals(_selectedRecentProject, entry))
         {
             _selectedRecentProject = null;
@@ -2199,6 +2221,7 @@ public sealed class MainViewModel : ObservableObject
     private void ClearRecentProjects()
     {
         RecentProjects.Clear();
+        _lastProjectPath = null;
         _selectedRecentProject = null;
         OnPropertyChanged(nameof(SelectedRecentProject));
         OnPropertyChanged(nameof(HasRecentProjects));
@@ -2390,10 +2413,10 @@ public sealed class MainViewModel : ObservableObject
             MsiCustomName = NullIfEmpty(MsiCustomName),
             MsiAutoBumpVersion = MsiAutoBumpVersion,
             MsiWriteVersionBack = MsiWriteVersionBack,
-            LastProjectPath = string.IsNullOrWhiteSpace(ProjectPath) ? _lastProjectPath : ProjectPath,
+            LastProjectPath = _lastProjectPath,
             RecentProjects = RecentProjects.ToList(),
             FrontendOptions = CaptureFrontendOptions(),
-            LastFrontendProjectPath = string.IsNullOrWhiteSpace(FrontendProjectPath) ? _lastFrontendProjectPath : FrontendProjectPath,
+            LastFrontendProjectPath = _lastFrontendProjectPath,
             RecentFrontendProjects = RecentFrontendProjects.ToList(),
         });
     }
