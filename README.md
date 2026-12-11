@@ -146,7 +146,7 @@ powershell -ExecutionPolicy Bypass -File .\tools\make-installer.ps1 -Version 1.3
 
 **必须在普通（非沙箱）终端运行**：沙箱里 `dotnet publish` 写不了项目的 `obj`，产物还会继承 Low 完整性标签（脚本自带检测，会直接拒绝）。
 
-**版本号就是「能不能升级」**：唯一来源是 [DotnetPublishTool.App.csproj](src/DotnetPublishTool.App/DotnetPublishTool.App.csproj) 里的 ``Version``（当前 `1.3.0`），CI 与 `tools/make-installer.ps1` 都读它。升级代码由「发布者 + 产品名」稳定推导（要一直保持不变）；**产品码每次打包新生成**，所以同一个版本号重打出来的包也能装：安装时会先卸旧、再装新（等价 WiX 的 `AllowSameVersionUpgrades`，升级范围上限含本版本、防降级那条不含本版本）。只有**同一个 .msi 文件连装两次**会走维护模式，那种情况在「程序和功能」里点「修复」即可。发新版就改 ``Version`` 这一处，然后打 `v<版本>` tag；tag 与 ``Version`` 不一致时 CI 会直接失败。
+**版本号就是「能不能升级」**：唯一来源是 [DotnetPublishTool.App.csproj](src/DotnetPublishTool.App/DotnetPublishTool.App.csproj) 里的 ``Version``，CI 与 `tools/make-installer.ps1` 都读它。升级代码由「发布者 + 产品名」稳定推导（要一直保持不变）；**产品码每次打包新生成**，所以同一个版本号重打出来的包也能装：安装时会先卸旧、再装新（等价 WiX 的 `AllowSameVersionUpgrades`，升级范围上限含本版本、防降级那条不含本版本）。只有**同一个 .msi 文件连装两次**会走维护模式，那种情况在「程序和功能」里点「修复」即可。发新版就改 ``Version`` 这一处，然后打 `v<版本>` tag；tag 与 ``Version`` 不一致时 CI 会直接失败。
 
 **目标机要求**：框架依赖的产物要求目标机已装 **.NET 10 桌面运行时**（要自带运行时用 `-SelfContained`，体积大，且本机访问不到 NuGet 时会在还原阶段报 `NU1301`）。安装包不做代码签名，SmartScreen 会提示「未知发布者」。
 
@@ -166,6 +166,18 @@ powershell -ExecutionPolicy Bypass -File .\tools\make-installer.ps1 -Version 1.3
 - **装到 Program Files 的写路径提醒**：产物里的 `NLog.config` 若用 ``${basedir}`` 或相对路径当**写路径**（`fileName` / `archiveFileName` / `internalLogFile`），打包时会警告 —— 普通用户对安装目录只有读权限，日志会全部丢失（NLog 默认静默失败；开了 `throwExceptions` 会直接启动不起来）。建议写路径改用 ``${specialfolder:folder=LocalApplicationData}`` 或 ``${environment:variable=LOCALAPPDATA}``，装到用户可写目录。LaserMotionCardMap 2.1.6 装完没日志就是这个原因（2026-10-14）。
 - **打包 MSI 前把「运行时标识符」填成 `win-x64`**：留空时 `dotnet publish` 会变成与平台无关的发布，NuGet 包里各平台的原生库（`runtimes/**`、`*.so`、`*.dylib`、`*.aar`、`*.xcframework.zip`）会**整套**被抄进发布产物，安装包体积翻数倍（实测 86 个文件 / 370 MB → MSI 212 MB；填 `win-x64` 后是 60 MB）。现在勾了生成 MSI 却没填 RID 时，发布开始就会在日志里警告。
 - **升级卸旧版靠 ``Upgrade`` 表的 ``Attributes``**：`0x2` 是 `OnlyDetect`（只检测、**不卸载**），`0x100`/`0x200` 是版本区间端点是否含。现在「卸旧版」那行是 `0x100|0x200`（=768，上限含本版本，同版本重装才卸得掉），防降级那行只有 `0x2`（下限不含本版本）。写错成含 `OnlyDetect` 时：检测正常、安装成功、旧版本却原样留着（v1.1.0 的「升级不卸旧版」就是这个原因，2026-10-13 定位）。
+
+## 更新 DotnetPublishTool
+
+在 **设置 / 更新** 中可查看当前版本、包型、运行时变体和检测结果。正常启动默认在后台检查更高的正式版；关掉启动检测后仍可点「立即检测」。可忽略某个版本，或关闭全部自动提醒，两者都不影响手动检测和下载。「稍后」或关闭弹窗不会自动记为忽略。
+
+自定义 HTTPS 检测地址只提供版本信息。官方附件和 `SHA256SUMS.txt` 仍从固定的 [GitHub 发布页](https://github.com/yi-Xu-0100/DotnetPublishTool/releases) 对应 Release 获取，只接受与当前包型、RID 和依赖变体一致的附件。SHA-256 校验用于验证官方渠道附件的完整性，**不是代码签名**；本工具的 MSI 仍不签名。历史 Release 不补发摘要；未标记的旧版、开发版、本地手工生成的安装包及不匹配的检测结果，请从官方发布页手动更新。
+
+- 下载保存在 Windows 的「下载」已知文件夹（包括重定向位置）。同名同内容会复用，同名不同内容会另存。取消更新或关闭窗口会清理尚未保存的临时文件，已校验保存的附件仍可使用。
+- **ZIP**：只显示已校验的文件位置，可打开所在目录；请关闭软件后自行解压到新的目录运行。
+- **MSI**：正式安装版校验通过后可选「现在安装并重启软件」或「稍后」。确认后 Windows 会请求授权，当前软件退出后开始安装，确认目标版本已安装后自动重开。软件正在发布、无法安全交接、授权取消、安装失败或 Windows 需要重启时，仍可在下载目录找到原件并稍后重试。
+
+正式打包分别为 MSI、ZIP 构建载荷，并从最终附件验证版本和发行标识；`SHA256SUMS.txt` 覆盖最终命名的四个附件。新 Release 先上传到草稿。CI 重新下载草稿中的五个附件，逐项比对 SHA-256，并确认远端 tag 指向本次构建提交后才公开。已有 Release 保持原有附件。
 
 ## 环境要求
 

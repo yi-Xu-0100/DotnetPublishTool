@@ -18,10 +18,12 @@ public sealed class AppSettingsService
     };
 
     private readonly string _primaryPath;
+    private readonly bool _useDefaultFallback;
     private string? _effectivePath;
 
     public AppSettingsService(string? settingsPath = null)
     {
+        _useDefaultFallback = settingsPath is null;
         _primaryPath = settingsPath ?? Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
             "DotnetPublishTool",
@@ -90,6 +92,7 @@ public sealed class AppSettingsService
 
         yield return _primaryPath;
 
+        if (!_useDefaultFallback) yield break;
         var temp = Path.Combine(Path.GetTempPath(), "DotnetPublishTool", "settings.json");
         if (!string.Equals(temp, _primaryPath, StringComparison.OrdinalIgnoreCase))
         {
@@ -102,6 +105,10 @@ public sealed class AppSettingsService
     {
         settings.RecentProjects ??= [];
         settings.RecentFrontendProjects ??= [];
+        settings.IgnoredUpdateVersions = (settings.IgnoredUpdateVersions ?? [])
+            .Where(text => UpdateIdentity.TryParseTag(text, out _))
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
 
         // v2：默认命名改为「项目名_日期」，日期格式带时分秒。
         if (settings.SettingsVersion < 2)

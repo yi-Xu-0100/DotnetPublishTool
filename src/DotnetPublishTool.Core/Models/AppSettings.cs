@@ -4,10 +4,18 @@ namespace DotnetPublishTool.Core.Models;
 public sealed class AppSettings
 {
     /// <summary>当前设置结构版本；用于让新增的默认值在老配置上生效。</summary>
-    public const int CurrentSettingsVersion = 7;
+    public const int CurrentSettingsVersion = 8;
 
     /// <summary>设置结构版本；0 表示旧版（无版本号）。</summary>
     public int SettingsVersion { get; set; }
+
+    public bool CheckForUpdatesOnStartup { get; set; } = true;
+
+    public bool SuppressAutomaticUpdatePrompts { get; set; }
+
+    public string? UpdateDetectionUrl { get; set; }
+
+    public List<string> IgnoredUpdateVersions { get; set; } = [];
 
     /// <summary>输出根目录；为空时使用默认（文档/DotnetPublishTool）。</summary>
     public string? OutputRoot { get; set; }

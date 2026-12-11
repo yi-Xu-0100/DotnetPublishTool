@@ -6,7 +6,9 @@
   到 <Tag> 之间的提交（不含合并提交、不含 chore(release) 版本号提交），按类型分组渲染成 Markdown，
   供 CI 用 gh release create --notes-file 使用；本地也可单跑，看某次发版的正文长什么样。
 .PARAMETER Tag
-  目标 tag 或 ref（如 v1.1.2），默认 HEAD。该 ref 不存在时（手动触发、tag 还没建的场景）回退到 HEAD。
+  目标 tag 或 ref（如 v1.1.2），默认 HEAD。正式 tag 尚未创建时按 HEAD 取提交，并以请求的 tag 标记版本。
+.PARAMETER BuildCommit
+  CI 已构建的提交。指定时，从该提交取正文，并校验检出的 HEAD 与构建提交一致。
 .PARAMETER From
   起始 tag（不含）。默认自动取 <Tag> 之前最近的 tag；一个都没有时从第一个提交开始。
 .PARAMETER Output
@@ -17,6 +19,7 @@
 param(
     [string]$Tag = 'HEAD',
     [string]$From,
+    [string]$BuildCommit,
     [string]$Output = 'release-notes.md'
 )
 
@@ -27,10 +30,19 @@ $lf = [string][char]10
 
 # ---------- 目标 ref（tag 不存在时回退 HEAD）----------
 $target = $Tag
-& git rev-parse --verify --quiet "$target^{commit}" | Out-Null
-if ($LASTEXITCODE -ne 0) {
-    Write-Host "  提示：ref '$Tag' 不存在，正文改按当前 HEAD 生成。"
-    $target = 'HEAD'
+$releaseTag = $Tag -cmatch '^v(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)$'
+if ($BuildCommit) {
+    $head = & git rev-parse --verify HEAD
+    if ($LASTEXITCODE -ne 0 -or !$releaseTag -or $BuildCommit -cnotmatch '^[a-f0-9]{40}$' -or $head -cne $BuildCommit) {
+        throw 'Release 正文的 tag 或检出提交与本次构建不匹配。'
+    }
+    $target = $head
+} else {
+    & git rev-parse --verify --quiet "$target^{commit}" | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "  提示：ref '$Tag' 不存在，正文改按当前 HEAD 生成。"
+        $target = 'HEAD'
+    }
 }
 
 # ---------- 起始 tag ----------
@@ -46,6 +58,7 @@ Write-Host "  提交范围：$range"
 # ---------- 取提交（%x01 分隔字段、%x02 分隔提交，正文多行也安全）----------
 $format = '%H%x01%s%x01%b%x02'
 $raw = (& git log --no-merges "--pretty=format:$format" $range) -join $lf
+if ($LASTEXITCODE -ne 0) { throw "无法读取提交范围：$range" }
 $commits = @($raw -split [char]2) | Where-Object { $_.Trim().Length -gt 0 }
 
 $order = @('feat', 'fix', 'perf', 'refactor', 'docs', 'test', 'build', 'ci', 'style', 'chore')
@@ -86,7 +99,7 @@ foreach ($commit in $commits) {
 }
 
 # ---------- 组装 Markdown ----------
-$versionTag = if ($target -eq 'HEAD') { ((& git describe --tags --abbrev=0 2>$null | Select-Object -First 1)) } else { $target }
+$versionTag = if ($releaseTag) { $Tag } elseif ($target -eq 'HEAD') { ((& git describe --tags --abbrev=0 2>$null | Select-Object -First 1)) } else { $target }
 if ([string]::IsNullOrWhiteSpace($versionTag)) { $versionTag = 'v0.0.0' }
 $version = $versionTag -replace '^v', ''
 

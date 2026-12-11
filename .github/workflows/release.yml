@@ -27,6 +27,7 @@ jobs:
     runs-on: windows-latest
     outputs:
       version: ${{ steps.read.outputs.version }}
+      commit: ${{ steps.read.outputs.commit }}
     steps:
       - uses: actions/checkout@v4
 
@@ -41,8 +42,11 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $json = & dotnet msbuild src/DotnetPublishTool.App/DotnetPublishTool.App.csproj -nologo -getProperty:Version -getProperty:Configuration | Out-String
           $version = ($json | ConvertFrom-Json).Properties.Version
-          if ([string]::IsNullOrWhiteSpace($version)) { throw '取不到 App 项目的 <Version>，请先在 csproj 里补上。' }
+          if ($version -cnotmatch '^(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)$') { throw 'App 项目的 <Version> 必须是正式 x.y.z 版本。' }
+          $commit = & git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $commit -cnotmatch '^[a-f0-9]{40}$') { throw '无法识别本次构建提交。' }
           "version=$version" >> $env:GITHUB_OUTPUT
+          "commit=$commit" >> $env:GITHUB_OUTPUT
           Write-Host "版本号：$version"
 
       - name: 校验 tag 与版本号一致
@@ -50,9 +54,9 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $tag = '${{ github.ref_name }}'
+          $tag = $env:GITHUB_REF_NAME
           $expected = 'v${{ steps.read.outputs.version }}'
-          if ($tag -ne $expected) {
+          if ($tag -cne $expected) {
             throw "tag $tag 与 csproj 的版本号 $expected 不一致：先把 <Version> 改成 $($tag.TrimStart('v')) 再打 tag。"
           }
 
@@ -70,102 +74,240 @@ jobs:
             self_contained: true
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
 
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '10.0.x'
 
-      - name: 发布并生成 MSI
+      - name: 分渠道发布并验证最终附件
         shell: pwsh
-        run: |
-          $outDir = Join-Path 'artifacts' '${{ matrix.variant }}'
-          $arguments = @(
-            '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', 'tools/make-installer.ps1',
-            '-Version', '${{ needs.prepare.outputs.version }}',
-            '-OutputDirectory', $outDir
-          )
-          if ('${{ matrix.self_contained }}' -eq 'true') { $arguments += '-SelfContained' }
-
-          & powershell @arguments
-          if ($LASTEXITCODE -ne 0) { throw "make-installer.ps1 失败（退出码 $LASTEXITCODE）。" }
-
-      - name: 产出 MSI 与 zip（文件名带版本与变体）
-        id: pack
-        shell: pwsh
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          VARIANT: ${{ matrix.variant }}
+          SELF_CONTAINED: ${{ matrix.self_contained }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $stem = 'DotnetPublishTool_{0}_win-x64_{1}' -f '${{ needs.prepare.outputs.version }}', '${{ matrix.variant }}'
-          $variantDir = Join-Path 'artifacts' '${{ matrix.variant }}'
+          $rid = 'win-x64'
+          $stem = "DotnetPublishTool_$($env:VERSION)_$($rid)_$($env:VARIANT)"
+          $work = Join-Path $PWD 'artifacts'
+          $msiDir = Join-Path $work 'msi'
+          $zipDir = Join-Path $work 'zip-payload'
+          $dist = (New-Item -ItemType Directory -Path (Join-Path $work 'dist')).FullName
+          $selfContained = $env:SELF_CONTAINED -eq 'true'
+          $arguments = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', 'tools/make-installer.ps1',
+            '-Version', $env:VERSION, '-RuntimeIdentifier', $rid, '-OutputDirectory', $msiDir, '-OfficialUpdatePayload')
+          if ($selfContained) { $arguments += '-SelfContained' }
+          & powershell @arguments
+          if ($LASTEXITCODE -ne 0) { throw "生成 MSI 失败（$LASTEXITCODE）。" }
+          $msi = @(Get-ChildItem -LiteralPath $msiDir -File -Filter '*.msi')
+          if ($msi.Count -ne 1) { throw '没有唯一的 MSI 附件。' }
+          Copy-Item -LiteralPath $msi[0].FullName -Destination (Join-Path $dist "$stem.msi")
 
-          $msi = Get-ChildItem $variantDir -Filter '*.msi' | Select-Object -First 1
-          if ($null -eq $msi) { throw '没有生成 MSI。' }
-          Copy-Item $msi.FullName "$stem.msi" -Force
-
-          # 不用 Compress-Archive：它走 PS 5.1 的 Archive 模块，在无控制台的宿主上会因 Write-Progress 报错。
+          & dotnet publish src/DotnetPublishTool.App -c Release -r $rid "--self-contained:$($selfContained.ToString().ToLowerInvariant())" -p:UpdateChannel=zip -o $zipDir
+          if ($LASTEXITCODE -ne 0) { throw "生成 ZIP 载荷失败（$LASTEXITCODE）。" }
           Add-Type -AssemblyName System.IO.Compression.FileSystem
-          $publishDir = Join-Path $variantDir 'publish'
-          [System.IO.Compression.ZipFile]::CreateFromDirectory(
-            $publishDir, (Join-Path $PWD "$stem.zip"),
-            [System.IO.Compression.CompressionLevel]::Optimal, $false)
+          [IO.Compression.ZipFile]::CreateFromDirectory($zipDir, (Join-Path $dist "$stem.zip"), [IO.Compression.CompressionLevel]::Optimal, $false)
 
-          "stem=$stem" >> $env:GITHUB_OUTPUT
-          Get-ChildItem "$stem.msi", "$stem.zip" | Select-Object Name, Length | Format-Table
+          foreach ($channel in @('msi','zip')) {
+            & dotnet run --project tools/DotnetPublishTool.Smoke --no-build -- check-release-identity (Join-Path $dist "$stem.$channel") $env:VERSION $channel $rid $env:VARIANT $work
+            if ($LASTEXITCODE -ne 0) { throw "最终 $channel 的身份验证失败（$LASTEXITCODE）。" }
+          }
 
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ steps.pack.outputs.stem }}
-          path: |
-            ${{ steps.pack.outputs.stem }}.msi
-            ${{ steps.pack.outputs.stem }}.zip
+          name: packages-${{ matrix.variant }}
+          path: artifacts/dist/*
+          if-no-files-found: error
+          retention-days: 30
+
+  checksums:
+    name: 汇总并校验最终附件
+    needs: [prepare, build]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: packages-*
+          path: dist
+          merge-multiple: true
+
+      - name: 生成并复算 SHA256SUMS.txt
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $expected = @(foreach ($variant in @('framework-dependent','self-contained')) {
+            foreach ($channel in @('msi','zip')) { "DotnetPublishTool_$($env:VERSION)_win-x64_$variant.$channel" }
+          })
+          $actual = @(Get-ChildItem -LiteralPath dist -File | ForEach-Object Name)
+          if (Compare-Object $expected $actual -CaseSensitive) { throw '最终附件不等于预期四件套。' }
+          $manifest = Join-Path (Resolve-Path dist).Path 'SHA256SUMS.txt'
+          $rows = foreach ($name in $expected) {
+            $hash = (Get-FileHash -LiteralPath (Join-Path dist $name) -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $name"
+          }
+          [IO.File]::WriteAllText($manifest, ($rows -join [char]10) + [char]10, [Text.UTF8Encoding]::new($false))
+          $verified = foreach ($line in [IO.File]::ReadAllLines($manifest)) {
+            if ($line -cnotmatch '^([a-f0-9]{64})  (.+)$') { throw "摘要格式错误：$line" }
+            $name = $Matches[2]
+            if ($name -cnotin $expected -or (Get-FileHash -LiteralPath (Join-Path dist $name) -Algorithm SHA256).Hash.ToLowerInvariant() -cne $Matches[1]) {
+              throw "附件摘要不匹配：$name"
+            }
+            $name
+          }
+          if (Compare-Object $expected $verified -CaseSensitive) { throw '摘要条目不等于预期四件套。' }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle
+          path: dist/*
           if-no-files-found: error
           retention-days: 30
 
   release:
-    name: 建 Release
-    needs: [prepare, build]
+    name: 发布齐备的 Release
+    needs: [prepare, checksums]
     if: github.ref_type == 'tag' || inputs.make_release
     runs-on: windows-latest
+    concurrency:
+      group: release-${{ needs.prepare.outputs.version }}
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0          # 生成 Release 正文要读提交历史与历史 tag
+          fetch-depth: 0
+          ref: ${{ needs.prepare.outputs.commit }}
 
       - uses: actions/download-artifact@v4
         with:
+          name: release-bundle
           path: dist
-          merge-multiple: true
 
-      - name: 创建或补全 Release
+      - name: 核对远端 tag 和草稿附件后公开
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          BUILD_COMMIT: ${{ needs.prepare.outputs.commit }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $version = '${{ needs.prepare.outputs.version }}'
-          $tag = "v$version"
-          Get-ChildItem dist | Select-Object Name, Length | Format-Table
+          $tag = "v$env:VERSION"
+          $repo = $env:GITHUB_REPOSITORY
+          $commit = $env:BUILD_COMMIT
+          $ref = "refs/tags/$tag"
+          $peeledRef = "$ref^{}"
+          $manifestName = 'SHA256SUMS.txt'
+          $assetNames = @(foreach ($variant in @('framework-dependent','self-contained')) {
+            foreach ($channel in @('msi','zip')) { "DotnetPublishTool_$($env:VERSION)_win-x64_$variant.$channel" }
+          })
+          $expected = $assetNames + $manifestName
+          $files = @(Get-ChildItem -LiteralPath dist -File)
+          if (Compare-Object $expected $files.Name -CaseSensitive) { throw '必须有预期的四个包及校验文件。' }
+          if ($commit -cnotmatch '^[a-f0-9]{40}$') { throw '缺少有效的构建提交。' }
+          $checkout = & git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $checkout -cne $commit) { throw '发布检出提交与构建提交不符。' }
 
-          $repo = '${{ github.repository }}'
-
-          # 正文按规范提交生成（feat/fix/docs… 分组），不用 GitHub 自动汇总
-          & tools/make-release-notes.ps1 -Tag $tag -Output release-notes.md
-          if ($LASTEXITCODE -ne 0) { throw "生成 Release 正文失败（退出码 $LASTEXITCODE）。" }
-          Get-Content release-notes.md -Encoding UTF8 | Select-Object -First 15
-
-          # 如果这个 tag 的 Release 已经存在（比如手工建过），就刷新正文并只补附件 —— 否则整条流水线会因为
-          # "release already exists" 失败，附件永远传不上去。
-          gh release view $tag -R $repo 2>&1 | Out-Null
-          if ($LASTEXITCODE -ne 0) {
-            gh release create $tag -R $repo --title "DotnetPublishTool $version" --notes-file release-notes.md
-            if ($LASTEXITCODE -ne 0) { throw "创建 Release 失败（退出码 $LASTEXITCODE）。" }
+          function Get-RemoteTagCommit {
+            $refs = @(& git ls-remote --exit-code origin $ref $peeledRef)
+            if ($LASTEXITCODE -eq 2) { return $null }
+            if ($LASTEXITCODE -ne 0) { throw "无法查询远端 tag $tag（$LASTEXITCODE）。" }
+            $objects = [System.Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
+            foreach ($row in $refs) {
+              $hash, $name = $row -split ([char]9), 2
+              if ($hash -cnotmatch '^[a-f0-9]{40}$' -or $name -cnotin @($ref, $peeledRef) -or !$objects.TryAdd($name, $hash)) {
+                throw "远端 tag 返回了无法确认的引用：$row"
+              }
+            }
+            if (!$objects.ContainsKey($ref)) { throw "远端缺少 tag $tag 的引用。" }
+            if ($objects.ContainsKey($peeledRef)) { return $objects[$peeledRef] }
+            return $objects[$ref]
           }
-          else {
-            Write-Host "Release $tag 已存在：刷新正文并上传/覆盖附件。"
-            gh release edit $tag -R $repo --notes-file release-notes.md
-            if ($LASTEXITCODE -ne 0) { throw "刷新 Release 正文失败（退出码 $LASTEXITCODE）。" }
+
+          function Assert-RemoteTag([switch] $AllowMissing) {
+            $pointedCommit = Get-RemoteTagCommit
+            if (!$pointedCommit -and $AllowMissing) { return }
+            if ($pointedCommit -cne $commit) { throw "远端 tag $tag 未指向本次构建提交 $commit。" }
           }
 
-          gh release upload $tag dist/* -R $repo --clobber
-          if ($LASTEXITCODE -ne 0) { throw "上传附件失败（退出码 $LASTEXITCODE）。" }
+          function Get-Draft {
+            $json = & gh api "repos/$repo/releases/$draftId"
+            if ($LASTEXITCODE -ne 0) { throw "无法复核 Release 草稿（$LASTEXITCODE）。" }
+            $draft = $json | ConvertFrom-Json
+            if ($draft.id -ne $draftId -or $draft.tag_name -cne $tag -or $draft.draft -ne $true -or $draft.prerelease -ne $false -or
+                (Compare-Object $expected @($draft.assets.name) -CaseSensitive)) { throw '草稿身份或附件清单不匹配，保持未公开。' }
+            $ids = [System.Collections.Generic.HashSet[long]]::new()
+            foreach ($asset in $draft.assets) {
+              if ($asset.id -le 0 -or !$ids.Add($asset.id) -or $asset.state -cne 'uploaded' -or
+                  $asset.size -ne (Get-Item -LiteralPath (Join-Path dist $asset.name)).Length) {
+                throw "草稿附件上传状态异常：$($asset.name)"
+              }
+            }
+            return $draft
+          }
 
-          gh release view $tag -R $repo --json name,tagName,assets
+          function Read-DraftAssetHash($asset, [string] $scratch) {
+            $destination = Join-Path $scratch $asset.name
+            # PowerShell 7.4+ writes native stdout as bytes when redirected to a file.
+            & gh api "repos/$repo/releases/assets/$($asset.id)" -H 'Accept: application/octet-stream' > $destination
+            if ($LASTEXITCODE -ne 0 -or (Get-Item -LiteralPath $destination).Length -ne $asset.size) {
+              throw "无法完整下载草稿附件：$($asset.name)"
+            }
+            return (Get-FileHash -LiteralPath $destination -Algorithm SHA256).Hash.ToLowerInvariant()
+          }
+
+          $isTagBuild = $env:GITHUB_REF_TYPE -eq 'tag'
+          Assert-RemoteTag -AllowMissing:(!$isTagBuild)
+          & gh release view $tag -R $repo --json isDraft 2>&1 | Out-Null
+          if ($LASTEXITCODE -eq 0) { throw "Release $tag 已存在。请先人工复核已有草稿。" }
+          & tools/make-release-notes.ps1 -Tag $tag -BuildCommit $commit -Output release-notes.md
+          if ($LASTEXITCODE -ne 0) { throw "生成 Release 正文失败（$LASTEXITCODE）。" }
+          $create = @('release','create',$tag,'-R',$repo,'--draft','--target',$commit,
+            '--title',"DotnetPublishTool $env:VERSION",'--notes-file','release-notes.md')
+          if ($isTagBuild) { $create += '--verify-tag' }
+          $create += @($files.FullName)
+          & gh @create
+          if ($LASTEXITCODE -ne 0) { throw "创建或上传草稿失败（$LASTEXITCODE）。" }
+
+          $view = & gh release view $tag -R $repo --json databaseId
+          if ($LASTEXITCODE -ne 0) { throw "无法取得 Release 草稿标识（$LASTEXITCODE）。" }
+          $draftId = ($view | ConvertFrom-Json).databaseId
+          if ($draftId -le 0) { throw 'Release 草稿标识无效。' }
+          $draft = Get-Draft
+          $scratch = (New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP "draft-assets-$draftId-$([Guid]::NewGuid().ToString('N'))")).FullName
+          try {
+            $manifest = $draft.assets | Where-Object { $_.name -ceq $manifestName }
+            $manifestHash = Read-DraftAssetHash $manifest $scratch
+            if ($manifestHash -cne (Get-FileHash -LiteralPath (Join-Path dist $manifestName) -Algorithm SHA256).Hash.ToLowerInvariant()) {
+              throw '草稿 SHA256SUMS.txt 与本次构建不符。'
+            }
+            $hashes = [System.Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
+            foreach ($line in [IO.File]::ReadAllLines((Join-Path $scratch $manifestName))) {
+              if ($line -cnotmatch '^([a-f0-9]{64})  (.+)$' -or $Matches[2] -cnotin $assetNames -or !$hashes.TryAdd($Matches[2], $Matches[1])) {
+                throw "草稿校验文件条目异常：$line"
+              }
+            }
+            if ($hashes.Count -ne $assetNames.Count) { throw '草稿校验文件缺少附件条目。' }
+            foreach ($asset in $draft.assets | Where-Object { $_.name -cne $manifestName }) {
+              if ((Read-DraftAssetHash $asset $scratch) -cne $hashes[$asset.name]) {
+                throw "草稿附件摘要不匹配：$($asset.name)"
+              }
+            }
+          } finally {
+            Remove-Item -LiteralPath $scratch -Recurse -Force
+          }
+
+          # Draft creation can defer tag creation. In manual mode, create only a missing ref at the built commit.
+          if (!$isTagBuild -and !(Get-RemoteTagCommit)) {
+            & gh api --method POST "repos/$repo/git/refs" -f "ref=$ref" -f "sha=$commit" --silent
+            if ($LASTEXITCODE -ne 0) { throw "无法为本次构建创建远端 tag $tag（$LASTEXITCODE）。" }
+          }
+          $freshDraft = Get-Draft
+          if (Compare-Object $draft.assets $freshDraft.assets -Property id,name,size,state -CaseSensitive) {
+            throw '复核后草稿附件发生变化，保持未公开。'
+          }
+          Assert-RemoteTag
+          & gh api --method PATCH "repos/$repo/releases/$draftId" -F draft=false --silent
+          if ($LASTEXITCODE -ne 0) { throw "公开 Release 失败（$LASTEXITCODE）。" }

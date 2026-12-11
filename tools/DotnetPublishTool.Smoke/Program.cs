@@ -9,6 +9,8 @@ DotnetPublishTool 端到端冒烟工具
   publish  <project> [options]            按配置发布（可打包）
   pack-msi <发布目录> [options]            把已发布的目录做成 MSI 安装包
   frontend <前端项目目录> [options]        构建前端项目（pnpm/npm/yarn）并把 dist 打成 zip
+  check-updates                            离线验证更新发现、资产匹配和下载安全
+  check-release-identity <包> <版本> <msi|zip> <rid> <variant> <临时目录>
   bump     <版本> [<版本> ...]             只算「自动递增版本」的结果，用于核对规则
 
 options:
@@ -81,6 +83,8 @@ return command switch
     "pack-msi" => PackMsi(rest),
     "frontend" => await FrontendAsync(rest),
     "bump" => Bump(rest),
+    "check-updates" => await UpdateSmoke.RunAsync(),
+    "check-release-identity" => UpdateSmoke.CheckReleaseIdentity(rest),
     _ => Unknown(),
 };
 

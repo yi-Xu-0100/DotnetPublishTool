@@ -10,7 +10,7 @@ using DotnetPublishTool.Core.Services;
 
 namespace DotnetPublishTool.App.ViewModels;
 
-public sealed class MainViewModel : ObservableObject
+public sealed partial class MainViewModel : ObservableObject
 {
     private static readonly string[] KnownRuntimeIdentifiers =
     [
@@ -125,7 +125,7 @@ public sealed class MainViewModel : ObservableObject
         OpenProjectFolderCommand = new RelayCommand(OpenProjectFolder, () => SelectedProject is not null);
         OpenOutputFolderCommand = new RelayCommand(OpenOutputFolder, () => SelectedProject is not null);
         CancelCommand = new RelayCommand(Cancel, () => IsBusy);
-        PublishCommand = new AsyncRelayCommand(PublishAsync, () => !IsBusy && SelectedProject is not null);
+        PublishCommand = new AsyncRelayCommand(PublishAsync, () => !IsBusy && !PublishBlockedByUpdate && SelectedProject is not null);
         BrowseFrontendProjectCommand = new RelayCommand(BrowseFrontendProject, () => !IsBusy);
         ClearRecentFrontendProjectsCommand = new RelayCommand(ClearRecentFrontendProjects, () => RecentFrontendProjects.Count > 0);
         BrowseFrontendOutputCommand = new RelayCommand(BrowseFrontendOutput, () => !IsBusy);
@@ -133,10 +133,11 @@ public sealed class MainViewModel : ObservableObject
         OpenFrontendOutputFolderCommand = new RelayCommand(OpenFrontendOutputFolder);
         OpenFrontendDistFolderCommand = new RelayCommand(OpenFrontendDistFolder, () => _frontendProject is not null);
         BuildAndPackageFrontendCommand = new AsyncRelayCommand(
-            () => FrontendPackageAsync(build: true), () => !IsBusy && _frontendProject is not null);
+            () => FrontendPackageAsync(build: true), () => !IsBusy && !PublishBlockedByUpdate && _frontendProject is not null);
         PackageFrontendOnlyCommand = new AsyncRelayCommand(
-            () => FrontendPackageAsync(build: false), () => !IsBusy && _frontendProject is not null);
+            () => FrontendPackageAsync(build: false), () => !IsBusy && !PublishBlockedByUpdate && _frontendProject is not null);
 
+        InitializeUpdateCommands();
         ExtraProperties.CollectionChanged += OnExtraPropertiesChanged;
     }
 
@@ -1083,6 +1084,7 @@ public sealed class MainViewModel : ObservableObject
 
         _initialized = true;
         var settings = _settingsService.Load();
+        RestoreUpdateSettings(settings);
 
         OutputRoot = string.IsNullOrWhiteSpace(settings.OutputRoot) ? PathLayout.DefaultOutputRoot : settings.OutputRoot!;
         MakeZip = settings.MakeZipAfterPublish;
@@ -1294,6 +1296,8 @@ public sealed class MainViewModel : ObservableObject
     /// <summary>生成并发布（按需打包）。</summary>
     public async Task<PublishResult?> PublishAsync()
     {
+        if (IsBusy || PublishBlockedByUpdate) return null;
+
         if (SelectedProject is null)
         {
             _dialogs.ShowError("请先选择一个项目。");
@@ -1867,6 +1871,8 @@ public sealed class MainViewModel : ObservableObject
     /// <summary>构建（可选）并把 dist 打成压缩包。</summary>
     private async Task<FrontendBuildResult?> FrontendPackageAsync(bool build)
     {
+        if (IsBusy || PublishBlockedByUpdate) return null;
+
         if (_frontendProject is null)
         {
             _dialogs.ShowError("请先选择一个前端项目目录（包含 package.json）。", "未选择前端项目");
@@ -2418,6 +2424,10 @@ public sealed class MainViewModel : ObservableObject
             FrontendOptions = CaptureFrontendOptions(),
             LastFrontendProjectPath = _lastFrontendProjectPath,
             RecentFrontendProjects = RecentFrontendProjects.ToList(),
+            CheckForUpdatesOnStartup = CheckForUpdatesOnStartup,
+            SuppressAutomaticUpdatePrompts = SuppressAutomaticUpdatePrompts,
+            UpdateDetectionUrl = UpdateDetectionUrl,
+            IgnoredUpdateVersions = IgnoredUpdateVersions.ToList(),
         });
     }
 

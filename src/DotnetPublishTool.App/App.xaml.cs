@@ -1,4 +1,5 @@
 using System.Windows;
+using System.Windows.Threading;
 using DotnetPublishTool.App.Services;
 using DotnetPublishTool.App.ViewModels;
 
@@ -21,6 +22,34 @@ public partial class App : Application
     {
         base.OnStartup(e);
 
+        if (e.Args.FirstOrDefault() == WindowsUpdateInstaller.WorkerSwitch)
+        {
+            Shutdown(Task.Run(() => WindowsUpdateInstaller.RunWorker(e.Args)).GetAwaiter().GetResult());
+            return;
+        }
+
+        var reopeningAfterUpdate = e.Args.FirstOrDefault() == WindowsUpdateInstaller.ReopenSwitch;
+        if (reopeningAfterUpdate && !WindowsUpdateInstaller.CanReopen(e.Args))
+        {
+            Shutdown(2);
+            return;
+        }
+
+        if (e.Args.Contains("--print-update-identity", StringComparer.Ordinal))
+        {
+            Shutdown(SelfTest.WriteUpdateIdentity(e.Args));
+            return;
+        }
+
+        if (e.Args.Contains("--selftest", StringComparer.OrdinalIgnoreCase)
+            || e.Args.Contains("--render", StringComparer.OrdinalIgnoreCase))
+        {
+            using var logging = NLog.LogManager.SuspendLogging();
+            _logDirectory = "自检不写用户日志";
+            Shutdown(SelfTest.Run(e.Args));
+            return;
+        }
+
         // 日志先就位：界面日志一关就没了，崩溃原因、操作轨迹必须落盘（NLog.config 决定写哪、写多细）。
         HookUnhandledExceptions();
         Log.Info("工具启动：" + DescribeVersion() + "；参数：" + string.Join(' ', e.Args));
@@ -33,21 +62,45 @@ public partial class App : Application
             Log.Warn(LogProblem);
         }
 
-        var headless = e.Args.Contains("--selftest", StringComparer.OrdinalIgnoreCase)
-            || e.Args.Contains("--render", StringComparer.OrdinalIgnoreCase);
-
-        if (headless)
-        {
-            var exitCode = SelfTest.Run(e.Args);
-            Log.Info("自检结束，退出码：" + exitCode);
-            Shutdown(exitCode);
-            return;
-        }
-
         var viewModel = AppServices.CreateMainViewModel(new WpfDialogService());
         var window = new MainWindow { DataContext = viewModel };
         MainWindow = window;
+        AttachUpdateWindowLifetime(window, viewModel);
+        viewModel.CloseForUpdate = window.Close;
         window.Show();
+        _ = Task.Run(WindowsUpdateInstaller.ReclaimAfterCrashAsync);
+        if (reopeningAfterUpdate) WindowsUpdateInstaller.SignalReopened(e.Args[5]);
+        _ = Dispatcher.InvokeAsync(() => _ = viewModel.StartAutomaticUpdateCheckAsync(),
+            DispatcherPriority.Background);
+    }
+
+    internal static void AttachUpdateWindowLifetime(Window window, MainViewModel viewModel)
+    {
+        var waitingForUpdates = false;
+        var canClose = false;
+        window.Closing += async (_, args) =>
+        {
+            if (canClose) return;
+            args.Cancel = true;
+            if (waitingForUpdates) return;
+            waitingForUpdates = true;
+
+            var stop = viewModel.StopUpdatesAsync();
+            if (stop.IsCompletedSuccessfully)
+            {
+                canClose = true;
+                args.Cancel = false;
+                return;
+            }
+
+            window.IsEnabled = false;
+            try { await stop; }
+            catch (Exception ex) { Log.Error(ex, "关闭时清理更新操作失败"); }
+            // Defer the second Close until the first Closing event returns.
+            await Dispatcher.Yield(DispatcherPriority.Normal);
+            canClose = true;
+            window.Close();
+        };
     }
 
     /// <summary>未处理异常也写进日志：只记录、不拦截，程序行为与以前一致。</summary>

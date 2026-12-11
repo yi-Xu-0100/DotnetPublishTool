@@ -34,6 +34,98 @@ public sealed class MsiBuildResult
 /// </summary>
 public sealed class MsiPackageBuilder
 {
+    public static string OfficialToolUpgradeCode => StableGuid.ToMsiString(StableGuid.From("DotnetPublishTool|DotnetPublishTool"));
+
+    public static string OfficialToolExecutableComponent => StableGuid.ToMsiString(StableGuid.From(OfficialToolUpgradeCode + "|DotnetPublishTool.exe"));
+
+    /// <summary>Reads the app assembly from a release MSI without running Windows Installer actions.</summary>
+    public static UpdateIdentity ReadReleasePayloadIdentity(string package, string scratchDirectory, string? expandScratchDirectory = null)
+    {
+        static void Check(uint result)
+        {
+            if (result != 0) throw new InvalidDataException($"读取 MSI 数据库失败（错误 {result}）。");
+        }
+
+        Check(MsiNative.OpenDatabase(Path.GetFullPath(package), IntPtr.Zero, out var db));
+        try
+        {
+            string ReadString(string query) => ReadRecord(query, record =>
+            {
+                var value = new System.Text.StringBuilder(512);
+                uint size = (uint)value.Capacity;
+                Check(MsiNative.RecordGetString(record, 1, value, ref size));
+                return value.ToString();
+            });
+
+            T ReadRecord<T>(string query, Func<IntPtr, T> read)
+            {
+                Check(MsiNative.DatabaseOpenView(db, query, out var view));
+                try
+                {
+                    Check(MsiNative.MsiViewExecute(view, IntPtr.Zero));
+                    Check(MsiNative.MsiViewFetch(view, out var record));
+                    try
+                    {
+                        var result = read(record);
+                        var next = MsiNative.MsiViewFetch(view, out var extra);
+                        if (extra != IntPtr.Zero) MsiNative.MsiCloseHandle(extra);
+                        if (next != MsiNative.ErrorNoMoreItems) throw new InvalidDataException("MSI 记录不唯一。");
+                        return result;
+                    }
+                    finally { MsiNative.MsiCloseHandle(record); }
+                }
+                finally { MsiNative.MsiCloseHandle(view); }
+            }
+
+            string ReadProperty(string name) => ReadString($"SELECT {Q("Value")} FROM {Q("Property")} WHERE {Q("Property")} = '{name}'");
+            if (ReadProperty("UpgradeCode") != OfficialToolUpgradeCode) throw new InvalidDataException("MSI 升级系列不匹配。");
+            var version = ReadProperty("ProductVersion");
+            var key = ReadString($"SELECT {Q("File")} FROM {Q("File")} WHERE {Q("FileName")} = 'DotnetPublishTool.dll'");
+            if (key.Length == 0 || key.Any(c => !(char.IsAsciiLetterOrDigit(c) || c is '_' or '.')) || key is "." or "..")
+                throw new InvalidDataException("MSI 载荷索引无效。");
+
+            var folderName = Guid.NewGuid().ToString("N");
+            var folder = Directory.CreateDirectory(Path.Combine(scratchDirectory, folderName)).FullName;
+            try
+            {
+                var cab = Path.Combine(folder, "payload.cab");
+                ReadRecord($"SELECT {Q("Data")} FROM {Q("_Streams")} WHERE {Q("Name")} = 'app.cab'", record =>
+                {
+                    using var file = new FileStream(cab, FileMode.CreateNew, FileAccess.Write);
+                    var buffer = new byte[65536];
+                    while (true)
+                    {
+                        uint size = (uint)buffer.Length;
+                        Check(MsiRecordReadStream(record, 1, buffer, ref size));
+                        if (size == 0) break;
+                        if (file.Length + size > 512L * 1024 * 1024) throw new InvalidDataException("MSI 内部 CAB 过大。");
+                        file.Write(buffer, 0, (int)size);
+                    }
+                    return 0;
+                });
+                var start = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "expand.exe"))
+                { UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = Environment.SystemDirectory };
+                var expandFolder = expandScratchDirectory is null ? folder : Path.Combine(expandScratchDirectory, folderName);
+                foreach (var arg in new[] { Path.Combine(expandFolder, "payload.cab"), "-F:" + key, expandFolder }) start.ArgumentList.Add(arg);
+                using var expand = Process.Start(start) ?? throw new IOException("无法启动 CAB 提取工具。");
+                expand.WaitForExit();
+                if (expand.ExitCode != 0) throw new InvalidDataException("MSI 载荷提取失败。");
+                using var assembly = File.OpenRead(Path.Combine(folder, key));
+                var identity = UpdateIdentity.FromAssemblyStream(assembly);
+                if (identity.Version?.ToString() != version || identity.Channel != "msi")
+                    throw new InvalidDataException("MSI 注册信息和应用发行标识不一致。");
+                return identity;
+            }
+            finally { Directory.Delete(folder, recursive: true); }
+        }
+        finally { MsiNative.MsiCloseHandle(db); }
+
+        static string Q(string field) => '\u0060' + field + '\u0060';
+    }
+
+    [System.Runtime.InteropServices.DllImport("msi.dll", ExactSpelling = true)]
+    private static extern uint MsiRecordReadStream(IntPtr record, uint field, byte[] data, ref uint size);
+
     /// <summary>cab 在 MSI 里的流名；Media.Cabinet 用 "#" + 流名 引用它，安装包因此只有一个文件。</summary>
     internal const string CabinetStreamName = "app.cab";
 

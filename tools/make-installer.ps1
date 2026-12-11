@@ -51,6 +51,9 @@
 .PARAMETER NoShortcut
   不创建开始菜单快捷方式。
 
+.PARAMETER OfficialUpdatePayload
+  仅供正式 Release 使用：要求默认 MSI 产品系列、标准 RID、从源码全量发布且版本一致。
+
 .PARAMETER SkipPublish
   跳过发布，直接用已有的发布产物（配合 -PublishDirectory）打包。
 
@@ -74,6 +77,7 @@ param(
     [switch]$SelfContained,
     [switch]$NoShortcut,
     [switch]$NoDesktopShortcut,
+    [switch]$OfficialUpdatePayload,
     [switch]$SkipPublish
 )
 
@@ -98,6 +102,32 @@ if ([bool](((whoami /groups) 2>$null) | Select-String 'S-1-16-4096')) {
 Write-Host "仓库：$repo"
 Write-Host "输出：$OutputDirectory"
 
+if ([string]::IsNullOrWhiteSpace($Version) -or $OfficialUpdatePayload) {
+    # 注意：只请求一个属性时 MSBuild 打印裸值，请求两个属性才输出 JSON —— 两种形状都要认。
+    $evaluated = & dotnet msbuild $projectPath -nologo -getProperty:Version -getProperty:Configuration
+    $text = ($evaluated | Out-String).Trim()
+    if ($text.StartsWith('{')) {
+        try { $projectVersion = ($text | ConvertFrom-Json).Properties.Version } catch { $projectVersion = $null }
+    }
+    else { $projectVersion = $text }
+
+    if ([string]::IsNullOrWhiteSpace($projectVersion)) {
+        throw '取不到 App 项目的 <Version>：请在 DotnetPublishTool.App.csproj 里写 <Version>，或用 -Version 指定。'
+    }
+
+    if ([string]::IsNullOrWhiteSpace($Version)) { $Version = $projectVersion }
+    Write-Host "版本号（来自 csproj）：$projectVersion"
+}
+
+if ($OfficialUpdatePayload) {
+    if ($SkipPublish -or $RuntimeIdentifier -cne 'win-x64' -or $ProductName -cne 'DotnetPublishTool' -or
+        $Manufacturer -cne 'DotnetPublishTool' -or -not [string]::IsNullOrWhiteSpace($UpgradeCode) -or
+        $Version -cne $projectVersion -or $Version -cnotmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') {
+        throw '正式更新 MSI 必须使用默认产品系列、win-x64、干净发布目录及 csproj 的正式版本。'
+    }
+    if (Test-Path -LiteralPath $PublishDirectory) { throw '正式更新 MSI 的发布目录必须尚未存在。' }
+}
+
 if (-not $SkipPublish) {
     Write-Host '发布界面…'
     $publishArgs = @('publish', $projectPath, '-c', $Configuration, '-o', $PublishDirectory)
@@ -106,28 +136,14 @@ if (-not $SkipPublish) {
     }
     $publishArgs += ('--self-contained:{0}' -f $SelfContained.IsPresent.ToString().ToLowerInvariant())
 
+    if ($OfficialUpdatePayload) { $publishArgs += "-p:UpdateChannel=msi" }
+
     & dotnet @publishArgs
     if ($LASTEXITCODE -ne 0) { throw "dotnet publish 失败（退出码 $LASTEXITCODE）。" }
 }
 
 if (-not (Test-Path (Join-Path $PublishDirectory 'DotnetPublishTool.exe'))) {
     throw "发布目录里没有 DotnetPublishTool.exe：$PublishDirectory"
-}
-
-if ([string]::IsNullOrWhiteSpace($Version)) {
-    # 注意：只请求一个属性时 MSBuild 打印裸值，请求两个属性才输出 JSON —— 两种形状都要认。
-    $evaluated = & dotnet msbuild $projectPath -nologo -getProperty:Version -getProperty:Configuration
-    $text = ($evaluated | Out-String).Trim()
-    if ($text.StartsWith('{')) {
-        try { $Version = ($text | ConvertFrom-Json).Properties.Version } catch { $Version = $null }
-    }
-    else { $Version = $text }
-
-    if ([string]::IsNullOrWhiteSpace($Version)) {
-        throw '取不到 App 项目的 <Version>：请在 DotnetPublishTool.App.csproj 里写 <Version>，或用 -Version 指定。'
-    }
-
-    Write-Host "版本号（来自 csproj）：$Version"
 }
 
 Write-Host "打包 MSI（产品名 $ProductName，版本 $Version）…"

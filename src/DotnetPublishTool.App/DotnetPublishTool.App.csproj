@@ -21,6 +21,18 @@
     <Platforms>AnyCPU;x64</Platforms>
   </PropertyGroup>
 
+  <PropertyGroup Condition="'$(UpdateChannel)' == 'msi' Or '$(UpdateChannel)' == 'zip'">
+    <UpdateVariant Condition="'$(SelfContained)' == 'true'">self-contained</UpdateVariant>
+    <UpdateVariant Condition="'$(SelfContained)' == 'false'">framework-dependent</UpdateVariant>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <AssemblyMetadata Include="DotnetPublishTool.Update.Version" Value="$(Version)" />
+    <AssemblyMetadata Include="DotnetPublishTool.Update.Channel" Value="$(UpdateChannel)" Condition="'$(UpdateVariant)' != ''" />
+    <AssemblyMetadata Include="DotnetPublishTool.Update.Rid" Value="$(RuntimeIdentifier)" Condition="'$(UpdateVariant)' != ''" />
+    <AssemblyMetadata Include="DotnetPublishTool.Update.Variant" Value="$(UpdateVariant)" Condition="'$(UpdateVariant)' != ''" />
+  </ItemGroup>
+
   <ItemGroup>
     <ProjectReference Include="..\DotnetPublishTool.Core\DotnetPublishTool.Core.csproj" />
 
